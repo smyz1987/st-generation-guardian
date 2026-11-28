@@ -1996,6 +1996,107 @@ async function scenarioCollapsedDraftListDoesNotRebuild() {
     ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
 }
 
+async function scenarioOldRecheckCannotReleaseNewGuard() {
+    console.log('\n[39] 旧生成的复核不能提前解除新生成的刷新保护');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, blockReload: true, autoRestore: false, guideSeen: true };
+    globalThis.__ggRecheckDelays = [80, 200, 400, 800];
+    globalThis.__ggPostGenGuardMs = 1000;
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'GuardRaceChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await sleep(1000);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '上一轮迟到落地的正文。');
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: '上一轮迟到落地的正文。', send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '新一轮仍在保护期的正文。');
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(120);
+
+    const unload = new ctx.__window.Event('beforeunload', { cancelable: true });
+    ctx.__window.dispatchEvent(unload);
+    ok('旧复核回来后仍拦截刷新', unload.defaultPrevented);
+
+    delete globalThis.__ggRecheckDelays;
+    delete globalThis.__ggPostGenGuardMs;
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioLandedCleanupPreservesOtherShadow() {
+    console.log('\n[40] 清理旧草稿不能误删另一轮影子副本');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const chat = makeChat();
+    const landedText = '已经完整落地的旧回复。';
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: landedText, send_date: 'x' });
+    const now = Date.now();
+    storage.setItem(STORE_KEY, JSON.stringify([{
+        id: 'old-landed', chatKey: 'ShadowChat', chatLen: 2, text: landedText,
+        type: 'normal', startedAt: now, updatedAt: now, endedCleanly: false,
+    }]));
+    storage.setItem('genGuardian.shadow.v1', JSON.stringify({
+        id: 'shadow-lost', chatKey: 'ShadowChat', chatLen: 3, text: '另一轮只存在于影子里的正文。',
+        type: 'normal', startedAt: now, updatedAt: now, shadowedAt: now,
+        tailHead: landedText.slice(0, 1), tailIsUser: false, charName: '沈砚', endedCleanly: false,
+    }));
+
+    const ctx = createWorld({ chat, chatId: 'ShadowChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await sleep(900);
+
+    ok('旧草稿被清理', !readSnapshots().some((item) => item.id === 'old-landed'));
+    ok('另一轮影子正文被恢复成草稿', readSnapshots().some((item) => item.id === 'shadow-lost'));
+    ok('恢复卡片显示另一轮正文', panelVisible() && panelText().includes('另一轮只存在于影子里的正文。'));
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioFailedFlushDoesNotRefreshActivity() {
+    console.log('\n[41] 写盘失败不能被误判为刚刚还有 token');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true, stallSeconds: 0 };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'ActivityChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await sleep(1000);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '写盘失败也要按最后 token 计时。');
+
+    const realNow = Date.now;
+    const realSet = storage.setItem;
+    Date.now = () => realNow() + 5.5 * 60 * 1000;
+    storage.setItem = () => { throw new Error('QuotaExceededError'); };
+    pagehide(ctx);
+    storage.setItem = realSet;
+    Date.now = () => realNow() + 6.5 * 60 * 1000;
+
+    eq('超过五分钟没有 token 后解除生成状态', window.GenerationGuardian.isGenerating(), false);
+    Date.now = realNow;
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    ok('解除状态时仍把正文保住', readSnapshots().some((item) => item.text === '写盘失败也要按最后 token 计时。'));
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
@@ -2038,6 +2139,9 @@ async function main() {
     await scenarioStreamingDoesNotReparseStorage();
     await scenarioStreamingKeepsSingleStallTimer();
     await scenarioCollapsedDraftListDoesNotRebuild();
+    await scenarioOldRecheckCannotReleaseNewGuard();
+    await scenarioLandedCleanupPreservesOtherShadow();
+    await scenarioFailedFlushDoesNotRefreshActivity();
 
     console.log(`\n==== 结果：${passed} 通过 / ${failures.length} 失败 ====`);
     if (failures.length) {

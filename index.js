@@ -542,6 +542,10 @@ let stallTimer = null;
  */
 let liveList = null;
 
+function lastActivityTime() {
+    return Number(buffer?.lastActivityAt ?? buffer?.updatedAt ?? 0);
+}
+
 /**
  * 「现在真的在生成吗」。
  * 不能只看 generating 这个 flag：万一 GENERATION_ENDED 事件丢了，flag 会永远为真，
@@ -552,7 +556,7 @@ function activelyGenerating() {
     if (!generating || !buffer) {
         return false;
     }
-    if (Date.now() - Number(buffer.updatedAt || 0) < GENERATION_STALE_MS) {
+    if (Date.now() - lastActivityTime() < GENERATION_STALE_MS) {
         return true;
     }
     // 结束事件丢了 / 页面休眠回来：就地解开，别继续挡刷新和扩展操作。
@@ -667,6 +671,7 @@ function onGenerationStarted(type = 'normal', options = {}, dryRun = false) {
         baseMes: type === 'continue' && last && !last.is_user ? String(last.mes || '') : null,
         text: '',
         startedAt: Date.now(),
+        lastActivityAt: Date.now(),
         updatedAt: Date.now(),
     };
     lastSavedText = '';
@@ -691,7 +696,7 @@ function armStallWatch(force = false) {
         if (!buffer || !generating) {
             return;
         }
-        const remaining = ms - (Date.now() - Number(buffer.updatedAt || 0));
+        const remaining = ms - (Date.now() - lastActivityTime());
         if (remaining > 0) {
             stallTimer = setTimeout(check, remaining);
             return;
@@ -700,7 +705,7 @@ function armStallWatch(force = false) {
         const length = String(buffer.text || '').length;
         // 太久没动静了：这不是「慢」，是这次生成已经死了（结束事件丢了）。
         // 把状态解开，否则会一直拦刷新和扩展按钮，反倒影响正常使用。
-        if (Date.now() - Number(buffer.updatedAt || 0) > GENERATION_STALE_MS) {
+        if (Date.now() - lastActivityTime() > GENERATION_STALE_MS) {
             releaseGeneration();
             if (!settings().quiet) {
                 toast(`这条生成已经没动静了，已解除「生成中」状态，草稿已保住 ${length} 字`, 'warning');
@@ -749,12 +754,14 @@ function onStreamToken(text) {
             id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
             text: '',
             startedAt: Date.now(),
+            lastActivityAt: Date.now(),
             updatedAt: Date.now(),
         };
         lastSavedText = '';
     }
     buffer.text = text;
-    buffer.updatedAt = Date.now();
+    buffer.lastActivityAt = Date.now();
+    buffer.updatedAt = buffer.lastActivityAt;
     if (storageFailed) {
         updateBadge(`已保存 ${text.length} 字（存储不可用）`);
     } else {
@@ -783,6 +790,7 @@ function adoptBuffer() {
         baseMes: null,
         text: '',
         startedAt: Date.now(),
+        lastActivityAt: Date.now(),
         updatedAt: Date.now(),
         adopted: true,
     };
@@ -858,7 +866,7 @@ function onGenerationFinished(reason) {
     const text = String(snapshot.text || '');
     if (!text.trim()) {
         removeSnapshot(snapshot.id);
-        settlePostGenerationGuard();
+        settlePostGenerationGuard(snapshot.id);
         return;
     }
 
@@ -875,12 +883,12 @@ function onGenerationFinished(reason) {
         snapshot.updatedAt = Date.now();
         upsertSnapshot(snapshot);
         scheduleLandedSweep();
-        settlePostGenerationGuard();
+        settlePostGenerationGuard(snapshot.id);
         return;
     }
 
     // 还没落地：撑起落盘保护窗口，等复核确认写进聊天了再放开
-    holdPostGenerationGuard();
+    holdPostGenerationGuard(snapshot.id);
 
     // 酒馆把这条消息塞进 ctx.chat 往往比 GENERATION_ENDED 晚半拍（真机实测过），
     // 所以这里不当场喊「没写进聊天」——只先记下来，隔几秒复核几次。
@@ -981,7 +989,7 @@ function scheduleLandedRecheck(snapshot, reason, attempt = 0) {
                 upsertSnapshot(snapshot);
                 scheduleLandedSweep();
                 // 确认已经写进聊天了，落盘保护可以撤了，别让她干等
-                settlePostGenerationGuard();
+                settlePostGenerationGuard(snapshot.id);
                 return;
             }
             scheduleLandedRecheck(snapshot, reason, attempt + 1);
@@ -1040,6 +1048,7 @@ let unloadGuardArmed = false;
 // 生成刚结束、字还在屏幕上但酒馆还没 saveChat 的那段保护窗口
 let postGenGuardUntil = 0;
 let postGenGuardTimer = null;
+let postGenGuardOwner = null;
 
 /**
  * 这次进页面，是不是被热重载扩展刷的。
@@ -1095,11 +1104,12 @@ function postGenGuardMs() {
 }
 
 /** 生成结束但字还没落盘：这段时间照拦，别让扩展的自动刷新把刚写完的字冲掉 */
-function holdPostGenerationGuard() {
+function holdPostGenerationGuard(owner = null) {
     if (!settings().blockReload) {
         return;
     }
     const hold = postGenGuardMs();
+    postGenGuardOwner = owner;
     postGenGuardUntil = Date.now() + hold;
     armUnloadGuard();
     if (postGenGuardTimer) {
@@ -1107,12 +1117,16 @@ function holdPostGenerationGuard() {
     }
     postGenGuardTimer = setTimeout(() => {
         postGenGuardTimer = null;
-        settlePostGenerationGuard();
+        settlePostGenerationGuard(owner);
     }, hold);
 }
 
-/** 确认落盘了（或压根没内容）：立刻放开，不用干等 12 秒 */
-function settlePostGenerationGuard() {
+/** 只解除对应这一轮的保护，旧复核不能提前放开新生成的窗口 */
+function settlePostGenerationGuard(owner = null) {
+    if (owner && postGenGuardOwner !== owner) {
+        return;
+    }
+    postGenGuardOwner = null;
     postGenGuardUntil = 0;
     if (postGenGuardTimer) {
         clearTimeout(postGenGuardTimer);
@@ -2280,7 +2294,6 @@ async function scanForRecovery() {
         list = list.filter((item) => !landedIds.includes(item.id));
         writeAll(list);
         liveList = null;
-        clearShadow();
     }
 
     // 影子副本：上一轮「看着已经落地」时删掉草稿前留的那一份。
