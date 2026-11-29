@@ -19,6 +19,7 @@ const STORE_KEY = 'genGuardian.snapshots.v1';
 
 /** 版本号从源码里读，升级时不用再改一遍测试 */
 const SRC_VERSION = (fs.readFileSync(path.join(repoRoot, 'index.js'), 'utf8').match(/VERSION = '([^']+)'/) || [])[1];
+const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(repoRoot, 'manifest.json'), 'utf8')).version;
 
 /* ------------------------------------------------------------------ *
  * 断言
@@ -2100,6 +2101,7 @@ async function scenarioFailedFlushDoesNotRefreshActivity() {
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
+    eq('manifest 与内部版本号一致', MANIFEST_VERSION, SRC_VERSION);
 
     await scenarioReloadAndResume();
     await scenarioNormalCompletionKeepsNothing();
