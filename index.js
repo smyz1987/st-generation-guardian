@@ -21,7 +21,7 @@ import { extension_settings, getContext } from '../../../extensions.js';
 
 const MODULE_NAME = 'generation-guardian';
 const TAG = '[GenerationGuardian]';
-const VERSION = '1.3.33';
+const VERSION = '1.3.34';
 const STORE_KEY = 'genGuardian.snapshots.v1';
 
 const MAX_SNAPSHOTS = 8;
@@ -312,36 +312,15 @@ function clipDraft(text) {
     return { text: `${head}\n\n……（中间过长已省略）……\n\n${tail}`, truncated: true };
 }
 
-/** 从草稿里抽几个特征片段，用于判断「这段文字是不是已经出现在某条消息里」 */
-function probeList(text) {
-    const t = String(text || '').trim();
-    if (!t) {
-        return [];
-    }
-    // 短回复没有足够的采样空间，整段当探针
-    if (t.length <= 20) {
-        return [t];
-    }
-    const probes = [t.slice(0, 30), t.slice(-40)];
-    if (t.length > 120) {
-        const start = Math.floor(t.length * 0.55);
-        probes.push(t.slice(start, start + 40));
-    }
-    return probes.map((probe) => probe.trim()).filter((probe) => probe.length >= 12);
-}
-
-function lastChatMessage() {
-    const chat = getContext().chat || [];
-    return chat.length ? chat[chat.length - 1] : null;
+function containsDraft(candidate, text) {
+    return String(candidate || '').includes(text);
 }
 
 /**
  * 草稿是否「已经完整落进聊天」。
  *
  * 这是整个扩展里唯一会「删草稿」的判据，所以一律往保守的方向判：
- * 只要长度对不上、探针没命中，就当作没落地，把草稿留着让用户自己决定。
- * 旧版只看文本探针，会把「模型正文重复了某个片段」误判成已保存，
- * 从而删掉真草稿；也会把 impersonate（生成的是 user 消息）永远判成未保存。
+ * 只有正文完整出现才算落地；采样探针会漏掉中间或结尾，不能用来删草稿。
  */
 function chatDraftLanded(snapshot) {
     const chat = getContext().chat || [];
@@ -349,54 +328,26 @@ function chatDraftLanded(snapshot) {
     if (!text || !chat.length) {
         return false;
     }
-    const probes = probeList(text);
-    if (!probes.length) {
-        return false;
-    }
 
     // 情形一：生成后多出一条新消息（普通回复 / 换一条 / 替我说话）
     if (chat.length > snapshot.chatLen) {
-        const last = chat[chat.length - 1];
-        const mes = String(last?.mes || '');
-        if (!mes.trim()) {
-            return false;
-        }
-        // 明显比草稿短 → 多半是被中断留下的半截，不算落地
-        if (mes.trim().length < text.length * 0.9) {
-            return false;
-        }
-        return probes.some((probe) => mes.includes(probe));
+        return containsDraft(chat[chat.length - 1]?.mes, text);
     }
 
     // 情形二：就地写回最后一条（继续生成追加 / 重新生成覆盖）
     if (chat.length === snapshot.chatLen) {
         const anchor = chat[snapshot.chatLen - 1];
         const mes = String(anchor?.mes || '');
-        const base = typeof snapshot.baseMes === 'string' ? snapshot.baseMes : null;
-        if (snapshot.type === 'continue' && base !== null) {
-            if (mes.trim().length < (base.length + text.length) * 0.9) {
-                return false;
-            }
-            return probes.some((probe) => mes.includes(probe));
+        if (snapshot.type === 'continue' || snapshot.type === 'regenerate') {
+            return containsDraft(mes, text);
         }
-        if (snapshot.type === 'regenerate') {
-            if (mes.trim().length < text.length * 0.9) {
-                return false;
-            }
-            return probes.some((probe) => mes.includes(probe));
-        }
-        // 情形三：换一条 —— 消息总数不变，新文本进了那条消息的 swipes 数组，
-        // 而 mes 也已经被换成新那条。不判这个的话「换一条」的草稿永远落地不了，
-        // 每次刷新都会弹一张「检测到未完成的回复」，其实早写完了。
+        // 情形三：换一条 —— 消息总数不变，新文本进了那条消息的 swipes 数组。
         if (snapshot.type === 'swipe') {
-            const pool = [String(anchor?.mes || '')];
+            const pool = [mes];
             if (Array.isArray(anchor?.swipes)) {
-                for (const item of anchor.swipes) {
-                    pool.push(String(item || ''));
-                }
+                pool.push(...anchor.swipes.map((item) => String(item || '')));
             }
-            return pool.some((candidate) => candidate.trim().length >= text.length * 0.9
-                && probes.some((probe) => candidate.includes(probe)));
+            return pool.some((candidate) => containsDraft(candidate, text));
         }
     }
 
@@ -447,32 +398,36 @@ function writeAll(list) {
             total += length;
         }
     }
+    let saved = false;
+    let visibleList = null;
     try {
         localStorage.setItem(STORE_KEY, JSON.stringify(budgeted));
         storageFailed = false;
+        saved = true;
+        visibleList = budgeted;
     } catch (error) {
         // 配额写满时逐条驱逐旧草稿重试，保证「当前这条」一定写得进去
         const evicted = budgeted.slice();
-        let ok = false;
         while (evicted.length > 1) {
             evicted.pop();
             try {
                 localStorage.setItem(STORE_KEY, JSON.stringify(evicted));
-                ok = true;
+                storageFailed = false;
+                saved = true;
+                visibleList = evicted;
+                console.warn(TAG, 'localStorage full, older drafts evicted');
                 break;
             } catch {
                 /* 继续驱逐 */
             }
         }
-        if (!ok) {
+        if (!saved) {
             storageFailed = true;
             console.warn(TAG, 'write snapshots failed', error);
-        } else {
-            storageFailed = false;
-            console.warn(TAG, 'localStorage full, older drafts evicted');
         }
     }
-    refreshSnapList();
+    refreshSnapList(visibleList);
+    return saved;
 }
 
 function upsertSnapshot(snapshot) {
@@ -490,11 +445,11 @@ function upsertSnapshot(snapshot) {
     } else {
         list.unshift(next);
     }
-    writeAll(list);
+    const saved = writeAll(list);
     if (generating) {
         liveList = list;
     }
-    return next;
+    return saved ? next : null;
 }
 
 function removeSnapshot(id) {
@@ -692,6 +647,12 @@ function onGenerationStarted(type = 'normal', options = {}, dryRun = false) {
         return;
     }
 
+    // 上一轮的结束事件丢失时，新开始事件仍不能把还没落盘的正文顶掉。
+    if (buffer?.text) {
+        flushNow();
+    }
+    liveList = liveList || readAll();
+
     buffer = {
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
         chatKey: currentChatKey(),
@@ -708,7 +669,6 @@ function onGenerationStarted(type = 'normal', options = {}, dryRun = false) {
     };
     lastSavedText = '';
     generating = true;
-    liveList = readAll();
     updateBadge('记录中…');
     armUnloadGuard();
     armStallWatch();
@@ -767,6 +727,20 @@ function onStreamToken(text) {
         generating = true;
         liveList = readAll();
         armUnloadGuard();
+    }
+    // 上一轮的结束事件丢失、开始事件又被当成重复事件时，新正文不会以旧正文为前缀。
+    // 先保住旧草稿，再开始记录新的一轮，避免两轮正文互相覆盖。
+    if (buffer.text && !text.startsWith(buffer.text)) {
+        flushNow();
+        liveList = liveList || readAll();
+        buffer = {
+            ...buffer,
+            id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+            text: '',
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+        };
+        lastSavedText = '';
     }
     buffer.text = text;
     buffer.updatedAt = Date.now();
@@ -839,9 +813,12 @@ function flushNow() {
     if (!text.length || text === lastSavedText) {
         return;
     }
-    lastSavedText = text;
     buffer.updatedAt = Date.now();
-    upsertSnapshot({ ...buffer });
+    if (upsertSnapshot({ ...buffer })) {
+        lastSavedText = text;
+    } else {
+        badgePending = `已保存 ${text.length} 字（存储不可用）`;
+    }
     // 落盘这一下本来就要走一遍主线程，顺手把字数直接刷出去，省得等下一次节流
     paintBadge(badgePending);
 }
@@ -1812,7 +1789,10 @@ function ensureUI() {
         if (!pendingSnapshot) {
             return;
         }
-        putToTextarea(pendingSnapshot.text);
+        if (!putToTextarea(pendingSnapshot.text)) {
+            toast('输入框不可用，草稿仍保留在已保存草稿里', 'warning');
+            return;
+        }
         removeSnapshot(pendingSnapshot.id);
         pendingSnapshot = null;
         hidePanel();
@@ -2590,7 +2570,10 @@ async function doResume(snapshot, { thenPrompt = false } = {}) {
 
     // 换一条 / 替我说话 → 只能放回输入框
     if (snapshot.type === 'swipe' || snapshot.type === 'impersonate') {
-        putToTextarea(text);
+        if (!putToTextarea(text)) {
+            toast('输入框不可用，草稿仍保留在已保存草稿里', 'warning');
+            return { mode: 'textarea', failed: true };
+        }
         removeSnapshot(snapshot.id);
         pendingSnapshot = null;
         toast('已把草稿放进输入框（这类生成没法自动续写）', 'info');
@@ -2716,10 +2699,15 @@ async function doResume(snapshot, { thenPrompt = false } = {}) {
                 chat.splice(stillThere, 1);
             }
         }
-        putToTextarea(text);
-        removeSnapshot(snapshot.id);
-        pendingSnapshot = null;
-        toast('写回聊天失败，草稿已放进输入框，请手动处理', 'warning');
+        if (putToTextarea(text)) {
+            removeSnapshot(snapshot.id);
+            pendingSnapshot = null;
+            toast('写回聊天失败，草稿已放进输入框，请手动处理', 'warning');
+        } else {
+            pendingSnapshot = snapshot;
+            showPanel(snapshot);
+            toast('写回聊天失败，输入框也不可用，草稿已保留', 'warning');
+        }
         return { mode: 'textarea', failed: true };
     }
 
@@ -3242,17 +3230,17 @@ function mountSettings(retry = 0) {
     refreshSnapList();
 }
 
-function refreshSnapList() {
+function refreshSnapList(snapshots = null) {
     const list = el('gg-snap-list');
     const count = el('gg-snap-count');
     if (!list || !count) {
         return;
     }
-    const snapshots = readAll();
-    count.textContent = String(snapshots.length);
+    const items = snapshots ?? readAll();
+    count.textContent = String(items.length);
     list.textContent = '';
 
-    if (!snapshots.length) {
+    if (!items.length) {
         const empty = document.createElement('div');
         empty.className = 'gg-snap-empty';
         empty.textContent = '暂无草稿';
@@ -3260,7 +3248,7 @@ function refreshSnapList() {
         return;
     }
 
-    for (const snapshot of snapshots) {
+    for (const snapshot of items) {
         const row = document.createElement('div');
         row.className = 'gg-snap-row';
 

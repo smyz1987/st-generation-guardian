@@ -1773,6 +1773,157 @@ async function scenarioMemoryLandedButDiskLost() {
     ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
 }
 
+async function scenarioNearCompleteDraftIsNotLanded() {
+    console.log('\n[32] 只差结尾的半截消息不能被误判成已保存');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false };
+
+    const draft = `${'甲'.repeat(100)}${'乙'.repeat(100)}最终结尾必须保留。`;
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'NearCompleteChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    pagehide(ctx);
+
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: draft.slice(0, -10), send_date: 'x' });
+    const ctx2 = createWorld({ chat, chatId: 'NearCompleteChat' });
+    await bootExtension();
+    await signalReady(ctx2);
+    await sleep(900);
+
+    ok('缺少结尾的草稿仍然弹出恢复卡片', panelVisible(), panelText());
+    eq('缺少结尾的草稿不会被删', readSnapshots().length, 1);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioFailedWriteRetriesSameText() {
+    console.log('\n[33] 写盘失败后，同一批文字在 pagehide 必须重试');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'RetryChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '同一批文字也必须重试写盘。');
+
+    const realSet = storage.setItem;
+    let failed = false;
+    storage.setItem = (key, value) => {
+        if (!failed && key === STORE_KEY && String(value).includes('同一批文字也必须重试写盘。')) {
+            failed = true;
+            throw new Error('QuotaExceededError');
+        }
+        realSet(key, value);
+    };
+    pagehide(ctx);
+    eq('第一次写盘确实失败', readSnapshots().length, 0);
+    pagehide(ctx);
+    storage.setItem = realSet;
+
+    eq('第二次 pagehide 重试后草稿存在', readSnapshots().length, 1);
+    eq('重试保存的是完整原文', readSnapshots()[0]?.text, '同一批文字也必须重试写盘。');
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioNewGenerationPreservesPreviousDraft() {
+    console.log('\n[34] 上一轮结束事件丢失时，新生成不能顶掉旧草稿');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'BackToBackChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '上一轮还没落盘的正文。');
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '新一轮正在生成的正文。');
+    pagehide(ctx);
+
+    const texts = readSnapshots().map((item) => item.text);
+    ok('旧草稿在替换骨架前已经落盘', texts.includes('上一轮还没落盘的正文。'), JSON.stringify(texts));
+    ok('新草稿也完整保存', texts.includes('新一轮正在生成的正文。'), JSON.stringify(texts));
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioMissingTextareaKeepsDraft() {
+    console.log('\n[35] 输入框不存在时，放入输入框失败不能删草稿');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'NoTextareaChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'swipe', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '输入框丢了也要保住这段。');
+    pagehide(ctx);
+
+    const ctx2 = createWorld({ chat, chatId: 'NoTextareaChat' });
+    document.getElementById('send_textarea').remove();
+    await bootExtension();
+    await signalReady(ctx2);
+    await sleep(900);
+    document.getElementById('gg-btn-textarea').click();
+    await sleep(60);
+
+    eq('无法放入输入框时草稿仍保留', readSnapshots().length, 1);
+    eq('保留的草稿内容完整', readSnapshots()[0]?.text, '输入框丢了也要保住这段。');
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioStreamingDoesNotReparseStorage() {
+    console.log('\n[36] 流式落盘不反复解析整份存储');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'PerfChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+
+    const realGet = storage.getItem.bind(storage);
+    let reads = 0;
+    storage.getItem = (key) => {
+        if (key === STORE_KEY) reads += 1;
+        return realGet(key);
+    };
+    for (const text of ['第一段', '第一段第二段', '第一段第二段第三段', '第一段第二段第三段第四段']) {
+        await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, text);
+        await sleep(360);
+    }
+    storage.getItem = realGet;
+
+    ok('四次落盘期间不重复读取存储', reads <= 1, `实际读取 ${reads} 次`);
+    eq('最终草稿仍然正确', readSnapshots()[0]?.text, '第一段第二段第三段第四段');
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
@@ -1808,6 +1959,11 @@ async function main() {
     await scenarioPanelFolds();
     await scenarioGuide();
     await scenarioMemoryLandedButDiskLost();
+    await scenarioNearCompleteDraftIsNotLanded();
+    await scenarioFailedWriteRetriesSameText();
+    await scenarioNewGenerationPreservesPreviousDraft();
+    await scenarioMissingTextareaKeepsDraft();
+    await scenarioStreamingDoesNotReparseStorage();
 
     console.log(`\n==== 结果：${passed} 通过 / ${failures.length} 失败 ====`);
     if (failures.length) {
