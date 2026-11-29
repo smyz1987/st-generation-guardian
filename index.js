@@ -21,7 +21,7 @@ import { extension_settings, getContext } from '../../../extensions.js';
 
 const MODULE_NAME = 'generation-guardian';
 const TAG = '[GenerationGuardian]';
-const VERSION = '1.3.34';
+const VERSION = '1.3.35';
 const STORE_KEY = 'genGuardian.snapshots.v1';
 
 const MAX_SNAPSHOTS = 8;
@@ -426,8 +426,10 @@ function writeAll(list) {
             console.warn(TAG, 'write snapshots failed', error);
         }
     }
-    refreshSnapList(visibleList);
-    return saved;
+    if (visibleList) {
+        refreshSnapList(visibleList);
+    }
+    return visibleList;
 }
 
 function upsertSnapshot(snapshot) {
@@ -445,11 +447,11 @@ function upsertSnapshot(snapshot) {
     } else {
         list.unshift(next);
     }
-    const saved = writeAll(list);
+    const savedList = writeAll(list);
     if (generating) {
-        liveList = list;
+        liveList = savedList;
     }
-    return saved ? next : null;
+    return savedList ? next : null;
 }
 
 function removeSnapshot(id) {
@@ -675,15 +677,23 @@ function onGenerationStarted(type = 'normal', options = {}, dryRun = false) {
 }
 
 /** 生成卡住（几十秒没有新 token 也没有结束事件）时，至少先把已有草稿钉死 */
-function armStallWatch() {
+function armStallWatch(force = false) {
+    if (stallTimer && !force) {
+        return;
+    }
     clearStallWatch();
     const ms = stallMs();
     if (!ms) {
         return;
     }
-    stallTimer = setTimeout(() => {
+    const check = () => {
         stallTimer = null;
         if (!buffer || !generating) {
+            return;
+        }
+        const remaining = ms - (Date.now() - Number(buffer.updatedAt || 0));
+        if (remaining > 0) {
+            stallTimer = setTimeout(check, remaining);
             return;
         }
         flushNow();
@@ -701,8 +711,9 @@ function armStallWatch() {
         if (length && !settings().quiet) {
             toast(`这条回复好像卡住了，已保住 ${length} 字草稿`, 'warning');
         }
-        armStallWatch();
-    }, ms);
+        armStallWatch(true);
+    };
+    stallTimer = setTimeout(check, ms);
 }
 
 function clearStallWatch() {
@@ -3134,6 +3145,9 @@ function mountSettings(retry = 0) {
         head?.addEventListener('click', () => {
             const open = root?.getAttribute('aria-expanded') === 'true';
             root?.setAttribute('aria-expanded', String(!open));
+            if (!open && rootId === 'gg-snap-fold') {
+                refreshSnapList(null, true);
+            }
         });
     }
 
@@ -3209,7 +3223,7 @@ function mountSettings(retry = 0) {
     });
     bindNumber('gg-set-stall', 'stallSeconds', 0, 600, STALL_WATCHDOG_MS / 1000, () => {
         if (generating) {
-            armStallWatch();
+            armStallWatch(true);
         }
     });
     const applyPreset = (text, label) => {
@@ -3227,17 +3241,23 @@ function mountSettings(retry = 0) {
         toast('草稿已清空', 'info');
     });
 
-    refreshSnapList();
+    refreshSnapList(null, true);
 }
 
-function refreshSnapList(snapshots = null) {
+function refreshSnapList(snapshots = null, force = false) {
     const list = el('gg-snap-list');
     const count = el('gg-snap-count');
     if (!list || !count) {
         return;
     }
     const items = snapshots ?? readAll();
-    count.textContent = String(items.length);
+    const countText = String(items.length);
+    if (count.textContent !== countText) {
+        count.textContent = countText;
+    }
+    if (!force && el('gg-snap-fold')?.getAttribute('aria-expanded') !== 'true') {
+        return;
+    }
     list.textContent = '';
 
     if (!items.length) {

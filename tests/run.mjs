@@ -1924,6 +1924,78 @@ async function scenarioStreamingDoesNotReparseStorage() {
     ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
 }
 
+async function scenarioStreamingKeepsSingleStallTimer() {
+    console.log('\n[37] 连续 token 不反复销毁并重建卡死计时器');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'TimerChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await sleep(1000);
+
+    const realSetTimeout = globalThis.setTimeout;
+    let longTimers = 0;
+    globalThis.setTimeout = (callback, delay, ...args) => {
+        if (Number(delay) >= 40000) longTimers += 1;
+        return realSetTimeout(callback, delay, ...args);
+    };
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    for (let i = 1; i <= 50; i += 1) {
+        await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, `第${i}批正文。`);
+    }
+    globalThis.setTimeout = realSetTimeout;
+
+    ok('五十次 token 只维持一个卡死计时器', longTimers <= 1, `实际创建 ${longTimers} 个`);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioCollapsedDraftListDoesNotRebuild() {
+    console.log('\n[38] 草稿列表收起时，流式落盘不重建列表 DOM');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'DomPerfChat' });
+    await bootExtension();
+    await signalReady(ctx);
+    await sleep(1000);
+
+    const fold = document.getElementById('gg-snap-fold');
+    const list = document.getElementById('gg-snap-list');
+    eq('草稿列表默认收起', fold?.getAttribute('aria-expanded'), 'false');
+    let mutations = 0;
+    const observer = new ctx.__window.MutationObserver((records) => {
+        mutations += records.filter((record) => record.type === 'childList').length;
+    });
+    observer.observe(list, { childList: true });
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, '收起时也要保存的正文。');
+    await sleep(360);
+    await sleep(0);
+    observer.disconnect();
+
+    eq('收起期间列表 DOM 没有被重建', mutations, 0);
+    ok('标题上的计数仍然更新', Number(document.getElementById('gg-snap-count')?.textContent) >= 1);
+
+    document.querySelector('#gg-snap-head').click();
+    await sleep(0);
+    ok('展开草稿列表时补渲染条目', list.children.length >= 1);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
@@ -1964,6 +2036,8 @@ async function main() {
     await scenarioNewGenerationPreservesPreviousDraft();
     await scenarioMissingTextareaKeepsDraft();
     await scenarioStreamingDoesNotReparseStorage();
+    await scenarioStreamingKeepsSingleStallTimer();
+    await scenarioCollapsedDraftListDoesNotRebuild();
 
     console.log(`\n==== 结果：${passed} 通过 / ${failures.length} 失败 ====`);
     if (failures.length) {
