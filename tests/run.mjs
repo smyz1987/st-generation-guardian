@@ -1753,7 +1753,8 @@ async function scenarioMemoryLandedButDiskLost() {
     await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
     await sleep(80);
 
-    ok('草稿没被当场删掉（真机上还有 3 分钟宽限）', readSnapshots().length === 1, String(readSnapshots().length));
+    ok('内存已落地 → 正常完成当场清草稿', readSnapshots().length === 0, String(readSnapshots().length));
+    ok('但留了影子副本兜底磁盘那一刻', Boolean(storage.getItem('genGuardian.shadow.v1')));
 
     // 模拟刷新回来：磁盘上的聊天记录里并没有那一条
     // （真刷新是整页重来，节流计时器也跟着清空；测试里手动清掉）
@@ -2098,6 +2099,52 @@ async function scenarioFailedFlushDoesNotRefreshActivity() {
     ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
 }
 
+/* ------------------------------------------------------------------ *
+ * [43] 复现用户报的 bug：正常生成完毕后，这条完整回复在真机默认设置下
+ *      会作为「已保存草稿」挂最长 3 分钟（landedGuess + scheduleLandedSweep）。
+ *      期望：正常落地即刻清掉草稿，只留影子副本兜底磁盘那一刻。
+ *      注意：本场景刻意【不】覆盖 __ggLandedSweepMs，用真机默认宽限。
+ * ------------------------------------------------------------------ */
+
+async function scenarioNormalFinishLeavesNoDraft() {
+    console.log('\n[43] 正常生成完毕（真机默认宽限）→ 草稿立刻不留、只留影子');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const full = '这是一段完整写完的回复，长度足够判定为已落地，正常结束后不该再赖在草稿里。';
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'CleanEndChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, full);
+    // 酒馆在 ENDED 之前已经把这条写进内存聊天 → chatDraftLanded 判为已落地
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: full, send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(120);
+
+    eq('正常完成后「已保存草稿」里不该挂这一条', readSnapshots().length, 0);
+    ok('但影子副本仍在（防 saveChat 那一刻没落盘）', Boolean(storage.getItem('genGuardian.shadow.v1')));
+    ok('不弹恢复卡片', !panelVisible());
+
+    // 生死线：模拟刷新回来、磁盘上确实没有那一条 → 影子必须能救回
+    delete globalThis.__ggScanRunning;
+    const diskChat = makeChat();
+    const ctx2 = createWorld({ chat: diskChat, chatId: 'CleanEndChat' });
+    await bootExtension();
+    await signalReady(ctx2);
+    await sleep(900);
+    ok('磁盘丢了也能从影子恢复',
+        readSnapshots().some((s) => s.text === full) || diskChat.some((m) => m.mes === full),
+        JSON.stringify(readSnapshots().map((s) => s.text.length)));
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
@@ -2144,6 +2191,7 @@ async function main() {
     await scenarioOldRecheckCannotReleaseNewGuard();
     await scenarioLandedCleanupPreservesOtherShadow();
     await scenarioFailedFlushDoesNotRefreshActivity();
+    await scenarioNormalFinishLeavesNoDraft();
 
     console.log(`\n==== 结果：${passed} 通过 / ${failures.length} 失败 ====`);
     if (failures.length) {

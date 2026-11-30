@@ -21,7 +21,7 @@ import { extension_settings, getContext } from '../../../extensions.js';
 
 const MODULE_NAME = 'generation-guardian';
 const TAG = '[GenerationGuardian]';
-const VERSION = '1.3.36';
+const VERSION = '1.3.37';
 const STORE_KEY = 'genGuardian.snapshots.v1';
 
 const MAX_SNAPSHOTS = 8;
@@ -872,17 +872,13 @@ function onGenerationFinished(reason) {
 
     // 正常结束时内容看起来已经在聊天里了，但「内存里能看到这段字」≠「磁盘上已经存了」。
     // 酒馆的 saveReply 先把文本写进 ctx.chat（内存），saveChat 是随后的异步 POST。
-    // 生成显示完了、可页面卡住 / 请求没回来时，内存里有、磁盘没有 ——
-    // 当场删草稿就是两头空：刷新进来聊天里没有，草稿也没了。
-    // 所以不立刻删：先留一份影子副本，再给草稿一个宽限窗口，
-    // 窗口内被刷 / 切聊天都还能扫到它；窗口过了没被翻出来才清掉。
+    // 内容已经在聊天里 = 这一轮正常完成，草稿不该再赖在「已保存草稿」里等人手删。
+    // 但「内存里看得到」≠「磁盘已落」，那一刻如果刷新，光删草稿会两头空 ——
+    // 所以先压一份影子副本再当场清草稿：影子对得上磁盘就自毁，对不上（saveChat 没回来）
+    // 下次进页面会把它恢复成草稿。保护一点没少，列表却干净了。
     if (chatDraftLanded(snapshot)) {
         writeShadow(snapshot);
-        snapshot.landedGuess = true;
-        snapshot.endedCleanly = false;
-        snapshot.updatedAt = Date.now();
-        upsertSnapshot(snapshot);
-        scheduleLandedSweep();
+        removeSnapshot(snapshot.id);
         settlePostGenerationGuard(snapshot.id);
         return;
     }
@@ -906,58 +902,12 @@ function onGenerationFinished(reason) {
  */
 const LANDED_RECHECK_DELAYS = [1200, 1500, 2000, 3000];
 
-/* 「看着已经落地」之后，草稿还留多久。
-   这段时间内刷新 / 切聊天都能扫到它：真没落盘就是救命的，真落盘了会被清理逻辑先删掉。
-   过了这段时间还没被翻出来（也没被清掉）才静悄悄删，免得存储被一轮轮备份堆满。 */
-const LANDED_SWEEP_MS = 3 * 60 * 1000;
-
-function landedSweepMs() {
-    const custom = Number(globalThis.__ggLandedSweepMs);
-    return Number.isFinite(custom) && custom >= 0 ? custom : LANDED_SWEEP_MS;
-}
-
 /* 「看着已经落地」的草稿，隔多久才算「真的没存下来」而不是「saveChat 还在路上」 */
 const AUTO_RESTORE_AFTER_MS = 10000;
 
 function autoRestoreAfterMs() {
     const custom = Number(globalThis.__ggAutoRestoreAfterMs);
     return Number.isFinite(custom) && custom >= 0 ? custom : AUTO_RESTORE_AFTER_MS;
-}
-
-/**
- * 宽限到点后的一次清扫。
- * 只挂一个定时器：连着生成好几轮时，不该堆出好几个「3 分钟后各 parse 一遍整个存储」
- * 的回调 —— 那几下一起来，手机上就是一次明显的主线程停顿。
- */
-let landedSweepTimer = null;
-
-function scheduleLandedSweep() {
-    if (landedSweepTimer) {
-        return;
-    }
-    landedSweepTimer = setTimeout(() => {
-        landedSweepTimer = null;
-        try {
-            const key = currentChatKey();
-            const list = readAll();
-            // 只动「当时看着落地了、就在这场聊天里、现在磁盘上也确实有」的
-            const dropped = list.filter((item) => item.landedGuess
-                && item.chatKey === key
-                && chatDraftLanded(item));
-            if (dropped.length) {
-                writeAll(list.filter((item) => !dropped.includes(item)));
-                liveList = null;
-                // 影子副本只在该删掉的那条就是它时才清：这中间如果她已经开始下一轮，
-                // 影子已经是新的那份了，不能连带清掉
-                const shadowNow = readShadow();
-                if (!shadowNow || dropped.some((item) => item.id === shadowNow.id)) {
-                    clearShadow();
-                }
-            }
-        } catch (error) {
-            console.warn(TAG, error);
-        }
-    }, landedSweepMs());
 }
 
 function recheckDelays() {
@@ -980,14 +930,9 @@ function scheduleLandedRecheck(snapshot, reason, attempt = 0) {
                 return;
             }
             if (chatDraftLanded(snapshot)) {
-                // 同 onGenerationFinished：这里看到的也只是内存里的 ctx.chat，
-                // saveChat 可能还没落盘。留影子 + 宽限窗口，不立刻删。
+                // 同 onGenerationFinished：确认已进聊天，当场清草稿、只留影子兜底磁盘那一刻
                 writeShadow(snapshot);
-                snapshot.landedGuess = true;
-                snapshot.endedCleanly = false;
-                snapshot.updatedAt = Date.now();
-                upsertSnapshot(snapshot);
-                scheduleLandedSweep();
+                removeSnapshot(snapshot.id);
                 // 确认已经写进聊天了，落盘保护可以撤了，别让她干等
                 settlePostGenerationGuard(snapshot.id);
                 return;
