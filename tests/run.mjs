@@ -2315,6 +2315,95 @@ async function scenarioExtraMessageAfterReply() {
     ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
 }
 
+/* ------------------------------------------------------------------ *
+ * [50]~[52] 放宽判据后的三条安全线：只有前半段对上绝不能算落地；
+ *      换一条 / 继续生成的正文被正则改写过也要认出来。
+ * ------------------------------------------------------------------ */
+
+async function scenarioHeadOnlyMustNotCountAsLanded() {
+    console.log('\n[50] 聊天里只存下前半截（缺结尾）→ 就算正常收尾也必须留着草稿');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const head = `${'前'.repeat(60)}面这一段酒馆存下来了，`;
+    const tail = '可是最后这段被截掉了，必须靠草稿才能补回来。';
+    const draft = `${head}${tail}`;
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'HeadOnlyChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    // 只写进聊天一半：尾巴丢了
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: head, send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(4200);
+
+    eq('缺结尾的草稿不能被判成已落地', readSnapshots().length, 1);
+    eq('草稿一字不少', String(readSnapshots()[0]?.text || ''), draft);
+    ok('不留影子（还没确认落地）', !storage.getItem('genGuardian.shadow.v1'));
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioSwipeStrippedStillLanded() {
+    console.log('\n[51] 换一条正常完成、新文本进 swipes 且标签被剥 → 不留草稿');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const draft = '<purple>换一条之后的正文，标签被正则剥掉了，剩下的字其实都在聊天里。</purple>';
+    const stored = '换一条之后的正文，标签被正则剥掉了，剩下的字其实都在聊天里。';
+    const chat = makeChat();
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: '上一版。', send_date: 'x', swipes: ['上一版。', stored], swipe_id: 1 });
+    const ctx = createWorld({ chat, chatId: 'SwipeStripChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'swipe', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('换一条被剥标签后不留草稿', readSnapshots().length, 0);
+    ok('不弹恢复卡片', !panelVisible());
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioContinueStrippedStillLanded() {
+    console.log('\n[52] 继续生成正常完成、追加的正文被改写过换行 → 不留草稿');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const draft = '接上去的那一段\r\n中间空了一行，结尾还留了个空格。 ';
+    const stored = '接上去的那一段\n\n中间空了一行，结尾还留了个空格。';
+    const chat = makeChat();
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: '前半段。', send_date: 'x' });
+    const ctx = createWorld({ chat, chatId: 'ContStripChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'continue', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    chat[chat.length - 1].mes = `前半段。${stored}`;
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('继续生成换行被改写后不留草稿', readSnapshots().length, 0);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
@@ -2368,6 +2457,9 @@ async function main() {
     await scenarioInterruptedHalfMustStay();
     await scenarioLateSkeletonStillLanded();
     await scenarioExtraMessageAfterReply();
+    await scenarioHeadOnlyMustNotCountAsLanded();
+    await scenarioSwipeStrippedStillLanded();
+    await scenarioContinueStrippedStillLanded();
 
     console.log(`\n==== 结果：${passed} 通过 / ${failures.length} 失败 ====`);
     if (failures.length) {
