@@ -2145,6 +2145,176 @@ async function scenarioNormalFinishLeavesNoDraft() {
     ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
 }
 
+/* ------------------------------------------------------------------ *
+ * [44]~[49] 复现用户报的 bug：正文明明正常写完 finish 了，草稿却还挂在
+ *      「已保存草稿」里要人手删。1.3.37 只认「逐字包含」，一旦酒馆写进聊天的
+ *      那条和流式原文不是逐字一致（全局正则剥了标签、思维链被抽走、换行被改、
+ *      别的扩展在后面又插了一条、开始事件丢了导致草稿骨架晚到），就认不出已落地。
+ * ------------------------------------------------------------------ */
+
+async function scenarioStrippedTagsStillLanded() {
+    console.log('\n[44] 全局正则把标签剥掉后才写进聊天 → 仍判为已落地，不留草稿');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const draft = '她推开门，<orange>「你来了。」</orange>屋里很暗，只有窗缝里漏进一线光。';
+    const stored = '她推开门，「你来了。」屋里很暗，只有窗缝里漏进一线光。';
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'StripTagChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: stored, send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('标签被剥掉后不留草稿', readSnapshots().length, 0);
+    ok('影子副本仍在（防 saveChat 那一刻没落盘）', Boolean(storage.getItem('genGuardian.shadow.v1')));
+    ok('不弹恢复卡片', !panelVisible());
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioReasoningStrippedStillLanded() {
+    console.log('\n[45] 思维链被酒馆抽走（正文只剩草稿的尾巴）→ 仍判为已落地');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const thinking = '我先想一下：她应该会先开口，然后再问起那封信。';
+    const body = '她抬起头，轻声说：「我在等你。」这句话说完，屋里安静了很久很久，久到能听见窗外的雨。';
+    const draft = `<thinking>${thinking}</thinking>${body}`;
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'ReasoningChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    chat.push({
+        name: '沈砚', is_user: false, is_system: false, mes: body, send_date: 'x',
+        extra: { reasoning: thinking },
+    });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('思维链被抽走后不留草稿', readSnapshots().length, 0);
+    ok('影子副本仍在', Boolean(storage.getItem('genGuardian.shadow.v1')));
+    ok('不弹恢复卡片', !panelVisible());
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioWhitespaceChangedStillLanded() {
+    console.log('\n[46] 换行 / 空白被酒馆改写后才写进聊天 → 仍判为已落地');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const draft = '第一段写完了。\r\n\r\n第二段  开头有两个空格。\r\n第三段结束。';
+    const stored = '第一段写完了。\n\n第二段 开头有两个空格。\n第三段结束。';
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'SpaceChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: stored, send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('空白被改写后不留草稿', readSnapshots().length, 0);
+    ok('影子副本仍在', Boolean(storage.getItem('genGuardian.shadow.v1')));
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioInterruptedHalfMustStay() {
+    console.log('\n[47] 被打断的半截消息绝不能被误删（放宽判据后的安全线）');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const draft = `${'甲'.repeat(120)}${'乙'.repeat(120)}最后这一句必须留在草稿里。`;
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'HalfChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, draft);
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: draft.slice(0, 100), send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STOPPED);
+    await sleep(4200);
+
+    eq('被打断的草稿必须留着', readSnapshots().length, 1);
+    eq('草稿内容一字不少', String(readSnapshots()[0]?.text || ''), draft);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioLateSkeletonStillLanded() {
+    console.log('\n[48] 开始事件丢了、草稿骨架晚到（chatLen 已含这条回复）→ 仍判为已落地');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const full = '这条回复其实早就写进聊天了，只是扩展没收到开始事件，事后才补的草稿骨架。';
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'LateChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: full, send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, full);
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('骨架晚到也不留草稿', readSnapshots().length, 0);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
+async function scenarioExtraMessageAfterReply() {
+    console.log('\n[49] 回复后面又被别的扩展插了一条 → 仍能在新增消息里认出正文已落地');
+    captureConsole();
+    storage.clear();
+    extensionSettingsStub['generation-guardian'] = { enabled: true, autoRestore: false, guideSeen: true };
+
+    const full = '正文完整写完了，后面那条是别的扩展自己插进来的状态栏。';
+    const chat = makeChat();
+    const ctx = createWorld({ chat, chatId: 'ExtraChat' });
+    await bootExtension();
+    await signalReady(ctx);
+
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(EVENT_TYPES.STREAM_TOKEN_RECEIVED, full);
+    chat.push({ name: '沈砚', is_user: false, is_system: false, mes: full, send_date: 'x' });
+    chat.push({ name: '沈砚', is_user: false, is_system: true, mes: '【状态栏】时间 21:07', send_date: 'x' });
+    await ctx.eventSource.emit(EVENT_TYPES.GENERATION_ENDED, chat.length);
+    await sleep(150);
+
+    eq('后面多插一条也不留草稿', readSnapshots().length, 0);
+
+    delete extensionSettingsStub['generation-guardian'];
+    const issues = restoreConsole();
+    ok('没有异常日志', issues.filter(([level]) => level === 'error').length === 0, JSON.stringify(issues));
+}
+
 async function main() {
     fs.mkdirSync(path.dirname(sandboxExtension), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'index.js'), sandboxExtension);
@@ -2192,6 +2362,12 @@ async function main() {
     await scenarioLandedCleanupPreservesOtherShadow();
     await scenarioFailedFlushDoesNotRefreshActivity();
     await scenarioNormalFinishLeavesNoDraft();
+    await scenarioStrippedTagsStillLanded();
+    await scenarioReasoningStrippedStillLanded();
+    await scenarioWhitespaceChangedStillLanded();
+    await scenarioInterruptedHalfMustStay();
+    await scenarioLateSkeletonStillLanded();
+    await scenarioExtraMessageAfterReply();
 
     console.log(`\n==== 结果：${passed} 通过 / ${failures.length} 失败 ====`);
     if (failures.length) {

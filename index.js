@@ -21,7 +21,7 @@ import { extension_settings, getContext } from '../../../extensions.js';
 
 const MODULE_NAME = 'generation-guardian';
 const TAG = '[GenerationGuardian]';
-const VERSION = '1.3.37';
+const VERSION = '1.3.38';
 const STORE_KEY = 'genGuardian.snapshots.v1';
 
 const MAX_SNAPSHOTS = 8;
@@ -50,6 +50,14 @@ const THEMES = {
 };
 const DEFAULT_THEME = 'almond';
 const TAIL_HEAD_LEN = 60;
+/* 「看着落地」判定里，尾巴对齐要看多少个字符（只留字母数字汉字的骨架） */
+const LANDED_TAIL_CHARS = 20;
+/* 骨架只剩草稿的一截时，这一截至少要有多少字才认（太短可能是巧合） */
+const LANDED_SLICE_MIN_CHARS = 30;
+/* 这一截至少占草稿的百分之多少，才认它是「酒馆自己抽掉的另一半」而不是被截断 */
+const LANDED_SLICE_MIN_PERCENT = 30;
+/* 草稿骨架太短时不走骨架判据：一两个字撞上别的消息就会误判成已落地 */
+const LANDED_SKELETON_MIN_CHARS = 8;
 // 单条草稿上限，防 localStorage 配额被打满后连新草稿都写不进去
 // （1 亿字符纯粹是「防呆」，正常一轮两万字都摸不到它）
 const MAX_DRAFT_CHARS = 1000000;
@@ -316,11 +324,86 @@ function containsDraft(candidate, text) {
     return String(candidate || '').includes(text);
 }
 
+/** 换行、零宽字符、连续空白差异不该让「已经落地」判不出来 */
+function normalizeForLanded(value) {
+    return String(value ?? '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .replace(/\r\n?/g, '\n')
+        .replace(/[ \t\u00A0\u3000]+/g, ' ')
+        .replace(/ *\n */g, '\n')
+        .trim();
+}
+
+/** 只留字母、数字和汉字：全局正则剥标签、包一层 HTML 之后仍然对得上 */
+function skeletonForLanded(value) {
+    return normalizeForLanded(value)
+        // 标签名本身是字母（<orange>…</orange>），不先剥掉就会被算进正文里对不上
+        .replace(/<[^>]*>/g, '')
+        .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/**
+ * 这一条消息里是不是已经装着草稿的正文。
+ *
+ * 判据从「逐字包含」放宽到三层，因为真机上酒馆写进聊天的那条常常和流式原文
+ * 不是逐字一致：全局正则剥了标签、思维链被抽走、换行被改写。逐字判不出来，
+ * 正文明明 finish 了草稿却还挂在列表里要人手删。
+ *
+ * 第四层（只剩草稿的一截）只在酒馆自己正常收尾时认：那时缺的另一半是酒馆主动
+ * 抽走的（思维链进 extra.reasoning），不是被截断；被打断的半截一律不认。
+ */
+function messageHoldsDraft(message, snapshot, prepared) {
+    const candidates = [String(message?.mes || '')];
+    if (Array.isArray(message?.swipes)) {
+        candidates.push(...message.swipes.map((item) => String(item || '')));
+    }
+
+    const { text, normDraft, skelDraft } = prepared;
+
+    for (const candidate of candidates) {
+        if (containsDraft(candidate, text)) {
+            return true;
+        }
+        if (normDraft && normalizeForLanded(candidate).includes(normDraft)) {
+            return true;
+        }
+        if (!skelDraft) {
+            continue;
+        }
+        const skelCandidate = skeletonForLanded(candidate);
+        if (!skelCandidate) {
+            continue;
+        }
+        if (skelCandidate.includes(skelDraft)) {
+            return true;
+        }
+        if (!snapshot?.endedCleanly) {
+            continue;
+        }
+        // 思维链被酒馆抽走：正文还在草稿里，只是不在 mes 里
+        const reasoning = skeletonForLanded(message?.extra?.reasoning || message?.extra?.thinking || '');
+        if (reasoning && skelDraft.includes(skelCandidate) && skelDraft.includes(reasoning)) {
+            return true;
+        }
+        // 草稿的尾巴原样留在聊天里，被抽掉的只有开头那一段
+        const tail = skelDraft.slice(-LANDED_TAIL_CHARS);
+        if (tail
+            && skelCandidate.length >= LANDED_SLICE_MIN_CHARS
+            && skelCandidate.length * 100 >= skelDraft.length * LANDED_SLICE_MIN_PERCENT
+            && skelDraft.includes(skelCandidate)
+            && skelCandidate.endsWith(tail)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /**
  * 草稿是否「已经完整落进聊天」。
  *
  * 这是整个扩展里唯一会「删草稿」的判据，所以一律往保守的方向判：
- * 只有正文完整出现才算落地；采样探针会漏掉中间或结尾，不能用来删草稿。
+ * 只有正文确实在聊天里才算落地；采样探针会漏掉中间或结尾，不能用来删草稿。
  */
 function chatDraftLanded(snapshot) {
     const chat = getContext().chat || [];
@@ -329,25 +412,37 @@ function chatDraftLanded(snapshot) {
         return false;
     }
 
-    // 情形一：生成后多出一条新消息（普通回复 / 换一条 / 替我说话）
-    if (chat.length > snapshot.chatLen) {
-        return containsDraft(chat[chat.length - 1]?.mes, text);
+    const skelDraft = skeletonForLanded(text);
+    const prepared = {
+        text,
+        normDraft: normalizeForLanded(text),
+        skelDraft: skelDraft.length >= LANDED_SKELETON_MIN_CHARS ? skelDraft : '',
+    };
+
+    const chatLen = Number(snapshot?.chatLen || 0);
+    const candidates = [];
+
+    // 情形一：生成后多出新消息 —— 逐条都看，别的扩展可能在回复后面又插了一条
+    if (chat.length > chatLen) {
+        for (let index = Math.max(0, chatLen); index < chat.length; index++) {
+            candidates.push(chat[index]);
+        }
+        return candidates.some((message) => messageHoldsDraft(message, snapshot, prepared));
     }
 
-    // 情形二：就地写回最后一条（继续生成追加 / 重新生成覆盖）
-    if (chat.length === snapshot.chatLen) {
-        const anchor = chat[snapshot.chatLen - 1];
-        const mes = String(anchor?.mes || '');
-        if (snapshot.type === 'continue' || snapshot.type === 'regenerate') {
-            return containsDraft(mes, text);
+    // 情形二：消息总数没变 —— 继续生成 / 重新生成 / 换一条都写回最后一条
+    if (chat.length === chatLen) {
+        const anchor = chat[chatLen - 1];
+        if (!anchor) {
+            return false;
         }
-        // 情形三：换一条 —— 消息总数不变，新文本进了那条消息的 swipes 数组。
-        if (snapshot.type === 'swipe') {
-            const pool = [mes];
-            if (Array.isArray(anchor?.swipes)) {
-                pool.push(...anchor.swipes.map((item) => String(item || '')));
-            }
-            return pool.some((candidate) => containsDraft(candidate, text));
+        if (snapshot.type === 'continue' || snapshot.type === 'regenerate' || snapshot.type === 'swipe') {
+            return messageHoldsDraft(anchor, snapshot, prepared);
+        }
+        // 开始事件丢了、草稿骨架是事后补的：chatLen 已经把这条回复算进去了，
+        // 这时正文就原样躺在最后一条里。
+        if (!anchor.is_user) {
+            return messageHoldsDraft(anchor, snapshot, prepared);
         }
     }
 
@@ -870,6 +965,9 @@ function onGenerationFinished(reason) {
         return;
     }
 
+    // 判「是否已落地」时就要用到它：正常收尾才允许认「酒馆自己抽走了一半」的正文
+    snapshot.endedCleanly = reason === 'ended';
+
     // 正常结束时内容看起来已经在聊天里了，但「内存里能看到这段字」≠「磁盘上已经存了」。
     // 酒馆的 saveReply 先把文本写进 ctx.chat（内存），saveChat 是随后的异步 POST。
     // 内容已经在聊天里 = 这一轮正常完成，草稿不该再赖在「已保存草稿」里等人手删。
@@ -889,7 +987,6 @@ function onGenerationFinished(reason) {
     // 酒馆把这条消息塞进 ctx.chat 往往比 GENERATION_ENDED 晚半拍（真机实测过），
     // 所以这里不当场喊「没写进聊天」——只先记下来，隔几秒复核几次。
     // ended = 酒馆自己正常收尾，草稿只当备份，绝不出卡片、绝不弹提示。
-    snapshot.endedCleanly = reason === 'ended';
     snapshot.updatedAt = Date.now();
     upsertSnapshot(snapshot);
     scheduleLandedRecheck(snapshot, reason);
